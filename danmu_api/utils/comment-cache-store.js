@@ -3,6 +3,8 @@ import { log } from './log-util.js';
 import { base64ToBytes, bytesToBase64 } from './codec-util.js';
 import {
   getCommentCache,
+  commentIsFresh,
+  isCommentCacheReusable,
   getCommentCacheEntry,
   getCommentCacheEpoch,
   getCommentStaleRetentionMs,
@@ -202,11 +204,9 @@ function getStaleRetentionSeconds() {
   return Math.max(getCacheTtlSeconds(), Math.round(retentionMs / 1000));
 }
 
-function isTimestampFresh(ts) {
-  if (!Number.isFinite(ts)) return false;
-  const minutes = Number(globals.commentCacheMinutes) || 0;
-  if (minutes <= 0) return false;
-  return (Date.now() - ts) <= minutes * 60_000;
+function payloadIsFresh(payload) {
+  const count = payload?.comments?.length ?? payload?.commentCount;
+  return commentIsFresh(payload?.ts, count);
 }
 
 function isTimestampWithinRetention(ts) {
@@ -315,35 +315,32 @@ async function writeDiskFile(fileName, bytes) {
 }
 
 async function readLayeredPayload(redisKey, diskFileName, { allowStale = false } = {}) {
-  const checkTs = allowStale ? isTimestampWithinRetention : isTimestampFresh;
-
+  // 过期的本地快照只能兜底，不得遮住另一台实例已更新的 Redis 数据。
+  let stale = null;
+  function inspect(payload, source) {
+    if (!payload) return null;
+    if (payloadIsFresh(payload)) return { payload, source, fresh: true };
+    if (allowStale && isTimestampWithinRetention(payload.ts) && (!stale || stale.payload.ts < payload.ts)) {
+      stale = { payload, source, fresh: false };
+    }
+    return null;
+  }
   if (canUseLocalRedisCommentCache()) {
     const localRedis = await getLocalRedisModule();
     if (localRedis) {
-      const raw = await localRedis.getLocalRedisEphemeral(redisKey);
-      const parsed = await decodeRedisPayload(raw);
-      if (parsed && checkTs(parsed.ts)) {
-        return { payload: parsed, source: 'localRedis', fresh: isTimestampFresh(parsed.ts) };
-      }
+      const hit = inspect(await decodeRedisPayload(await localRedis.getLocalRedisEphemeral(redisKey)), 'localRedis');
+      if (hit) return hit;
     }
   }
-
   if (canUseDiskCommentCache()) {
-    const parsed = await readDiskFile(diskFileName);
-    if (parsed && checkTs(parsed.ts)) {
-      return { payload: parsed, source: 'file', fresh: isTimestampFresh(parsed.ts) };
-    }
+    const hit = inspect(await readDiskFile(diskFileName), 'file');
+    if (hit) return hit;
   }
-
   if (canUseUpstashCommentCache()) {
-    const raw = await getUpstashEphemeral(redisKey);
-    const parsed = await decodeRedisPayload(raw);
-    if (parsed && checkTs(parsed.ts)) {
-      return { payload: parsed, source: 'upstash', fresh: isTimestampFresh(parsed.ts) };
-    }
+    const hit = inspect(await decodeRedisPayload(await getUpstashEphemeral(redisKey)), 'upstash');
+    if (hit) return hit;
   }
-
-  return null;
+  return stale;
 }
 
 async function writeLayeredPayload(redisKey, diskFileName, payload, { ttlSecondsOverride, expectedEpoch } = {}) {
@@ -395,7 +392,7 @@ export async function readPersistedCommentCacheState(cacheKey, { allowStale = fa
 
   const comments = hit.payload.comments;
   const minCount = Math.max(0, globals.commentCacheMinCount || 0);
-  if (comments.length === 0 || (hit.fresh && minCount > 0 && comments.length < minCount)) {
+  if (comments.length === 0 || (minCount > 0 && comments.length < minCount)) {
     return null;
   }
 
@@ -415,19 +412,23 @@ export async function readPersistedCommentCacheState(cacheKey, { allowStale = fa
   }
 
   log('info', `[cache] L2 (${hit.source}) 命中${hit.fresh ? '全量' : '过期兜底'}弹幕缓存: "${cacheKey}" (${comments.length} 条)`);
-  return { comments, fresh: hit.fresh, source: hit.source };
+  return { comments, fresh: hit.fresh, source: hit.source, timestamp: hit.payload.ts };
 }
 
 export async function writePersistedCommentCache(cacheKey, comments, { expectedEpoch = getCommentCacheEpoch() } = {}) {
-  if (!isCommentCachePersistEnabled() || !cacheKey || !Array.isArray(comments) || comments.length === 0) return false;
+  if (!isCommentCachePersistEnabled() || !cacheKey || !Array.isArray(comments) || !isCommentCacheReusable(comments.length)) return false;
   if (expectedEpoch !== getCommentCacheEpoch()) return false;
+  const entry = globals.commentCache.get(cacheKey);
+  if (entry && entry.comments !== comments) return false;
+  const ts = entry?.timestamp ?? Date.now();
   const hash = await sha256Hex(cacheKey);
-  // 弹幕本体按兜底保留窗口设置物理过期时间，逻辑过期由 payload.ts 与 COMMENT_CACHE_MINUTES 控制，
+  if (entry && globals.commentCache.get(cacheKey) !== entry) return false;
+  // 物理保留期用于过期兜底，逻辑新鲜期从首次抓取起按条数计算，
   // 以便 TTL 到期后拉取失败时仍可降级返回旧弹幕。
   return trackPersistenceWrite(() => writeLayeredPayload(
     `${COMMENT_KEY_PREFIX}${hash}`,
     `c-${hash}.gz`,
-    { v: 1, ts: Date.now(), comments },
+    { v: 1, ts, comments },
     { ttlSecondsOverride: getStaleRetentionSeconds(), expectedEpoch },
   ));
 }
@@ -475,6 +476,9 @@ export async function readPersistedFormattedCache(cacheKey, formatCacheKey) {
   const hash = await sha256Hex(`${cacheKey}\0${formatCacheKey}`);
   const hit = await readLayeredPayload(`${FORMAT_KEY_PREFIX}${hash}`, `f-${hash}.gz`);
   if (!hit || !hit.payload?.converted) return null;
+  // 格式化结果必须来自当前弹幕快照，旧版无快照标志的格式缓存按需重新生成。
+  const entry = getCommentCacheEntry(cacheKey);
+  if (!entry || entry.timestamp !== hit.payload.ts || entry.comments.length !== hit.payload.commentCount) return null;
   const result = deserializeConvertedResult(hit.payload.converted);
   if (!result) return null;
   log('info', `[cache] L2 (${hit.source}) 命中全量格式缓存: "${cacheKey}" [${formatCacheKey}]`);
@@ -484,13 +488,15 @@ export async function readPersistedFormattedCache(cacheKey, formatCacheKey) {
 export async function writePersistedFormattedCache(cacheKey, formatCacheKey, converted, { expectedEpoch = getCommentCacheEpoch() } = {}) {
   if (!isCommentCachePersistEnabled() || !cacheKey || !formatCacheKey || !converted) return false;
   if (expectedEpoch !== getCommentCacheEpoch()) return false;
+  const entry = getCommentCacheEntry(cacheKey);
+  if (!entry || (entry.formatted.get(formatCacheKey)?.result && entry.formatted.get(formatCacheKey).result !== converted)) return false;
   const serialized = serializeConvertedResult(converted);
   if (!serialized) return false;
   const hash = await sha256Hex(`${cacheKey}\0${formatCacheKey}`);
   return trackPersistenceWrite(() => writeLayeredPayload(
     `${FORMAT_KEY_PREFIX}${hash}`,
     `f-${hash}.gz`,
-    { v: 1, ts: Date.now(), converted: serialized },
+    { v: 2, ts: entry.timestamp, commentCount: entry.comments.length, converted: serialized },
     { expectedEpoch },
   ));
 }
@@ -505,7 +511,7 @@ export async function getCommentCacheStateWithL2(cacheKey) {
   const l2 = await readPersistedCommentCacheState(cacheKey, { allowStale: true });
   if (l2) {
     if (l2.fresh) {
-      setCommentCache(cacheKey, l2.comments, { tier: 'full', expectedEpoch: cacheEpoch });
+      setCommentCache(cacheKey, l2.comments, { tier: 'full', expectedEpoch: cacheEpoch, timestamp: l2.timestamp });
       return { comments: l2.comments, staleComments: null };
     }
     return { comments: null, staleComments: l1Stale || l2.comments };
@@ -524,7 +530,7 @@ export async function getFormattedCommentCacheWithL2(cacheKey, formatCacheKey) {
   const entry = getCommentCacheEntry(cacheKey);
   if (!entry || entry.tier !== 'full') return null;
   const l2 = await readPersistedFormattedCache(cacheKey, formatCacheKey);
-  if (!l2) return null;
+  if (!l2 || getCommentCacheEntry(cacheKey)?.generation !== entry.generation) return null;
   setFormattedCommentCache(cacheKey, formatCacheKey, l2, {
     tier: 'full',
     expectedGeneration: entry.generation,

@@ -15,6 +15,7 @@ import { readSourceTag } from './dan-any-lite-mapping.js';
 import { applyDanmuWatermarks, resolveWatermarkConfig } from './watermark-util.js';
 import {
   buildFormatCacheKey,
+  commentFreshMinutes,
   getCommentCacheEntry,
   getCommentCacheEpoch,
   setFormattedCommentCache,
@@ -319,7 +320,20 @@ export async function formatDanmuResponse(danmuData, queryFormat, context = {}) 
 
   log("info", `[system] [danmu] [format] Using format: ${format}`);
 
-  if (format === 'json') return jsonResponse(watermarkedData);
+  if (format === 'json') {
+    const response = jsonResponse(watermarkedData);
+    if (Array.isArray(danmuData?.comments)) {
+      // Tell clients how long this exact snapshot is reusable. Never extend it on a cache hit.
+      const entry = context.cacheKey && getCommentCacheEntry(context.cacheKey);
+      const remaining = entry && entry.comments === danmuData.comments
+        ? entry.timestamp + commentFreshMinutes(entry.comments.length) * 60_000 - Date.now()
+        : 0;
+      response.headers.set('X-Danmu-TTL', String(Math.max(0, Math.floor(remaining / 1000))));
+      response.headers.set('X-Danmu-Count', String(danmuData.comments.length));
+      response.headers.set('Access-Control-Expose-Headers', 'X-Danmu-TTL, X-Danmu-Count');
+    }
+    return response;
+  }
 
   const cacheKey = context.cacheKey;
   const canUseFormatCache = Boolean(cacheKey)

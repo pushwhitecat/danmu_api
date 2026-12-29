@@ -798,7 +798,7 @@ export class Envs {
       // 缓存配置
       'LOCAL_CACHE_ENABLED': { category: 'cache', type: 'boolean', description: '通用文件缓存开关，默认开启且仍需已有 .cache 目录；关闭后不读取或写入通用文件缓存，包括收藏与定时计划；已配置 Upstash 时仍可持久化。不影响本地弹幕文件、Bangumi Data 或 Redis', accessor: 'localCacheEnabled' },
       'SEARCH_CACHE_MINUTES': { category: 'cache', type: 'number', description: '搜索结果缓存时间(分钟)，默认3', min: 1, max: 120, accessor: 'searchCacheMinutes' },
-      'COMMENT_CACHE_MINUTES': { category: 'cache', type: 'number', description: '弹幕缓存时间(分钟)，默认3', min: 1, max: 120, accessor: 'commentCacheMinutes' },
+      'COMMENT_CACHE_MINUTES': { category: 'cache', type: 'number', description: '弹幕缓存上限（分钟，默认 3）。达到最低条数后，按少于 500、1500、3000 条及以上分档，分别最多保存 10、30、120、1440 分钟。', min: 1, max: 1440, accessor: 'commentCacheMinutes' },
       'COMMENT_CACHE_MIN_COUNT': { category: 'cache', type: 'number', description: '弹幕缓存最少条数，低于该值时重新获取；旧缓存多于新结果时可回退，默认100，设置0关闭条数下限', min: 0, max: 10000, accessor: 'commentCacheMinCount' },
       'COMMENT_CACHE_PERSIST': { category: 'cache', type: 'boolean', description: '弹幕与 dan-any 全量格式二级持久化开关，默认开启；开启后在已启用 Redis 或 .cache 文件缓存时将全量结果 Gzip 压缩持久化，跨重启与多实例复用', accessor: 'commentCachePersist' },
       'BANGUMI_DATA_CACHE_DAYS': { category: 'cache', type: 'number', description: 'Bangumi Data 缓存有效期(天)，设置0则每次请求时强制异步更新，默认7天', min: 0, max: 30, accessor: 'bangumiDataCacheDays' },

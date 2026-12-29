@@ -440,6 +440,19 @@ export function isCommentCacheReusable(count) {
     return count > 0 && (minCount === 0 || count >= minCount);
 }
 
+// COMMENT_CACHE_MINUTES 是上限，条数较少的剧集更早刷新。
+// 依旧尊重显式配置的最低条数（默认 100），0 表示关闭该下限。
+export function commentFreshMinutes(count) {
+    if (!isCommentCacheReusable(count)) return 0;
+    const cap = count < 500 ? 10 : count < 1500 ? 30 : count < 3000 ? 120 : 1440;
+    return Math.min(cap, Number(globals.commentCacheMinutes));
+}
+
+export function commentIsFresh(timestamp, count, now = Date.now()) {
+    const ttl = commentFreshMinutes(count) * 60_000;
+    return ttl > 0 && Number.isFinite(timestamp) && now - timestamp < ttl;
+}
+
 export function buildFormatCacheKey(format, envs = {}) {
     if (format === 'ass' || format === 'generic.ass') {
         const signature = ASS_FORMAT_ENV_KEYS.map(key => `${key}=${envs?.[key] ?? ''}`).join('|');
@@ -510,7 +523,7 @@ export function isCommentCacheValid(videoUrl) {
     const now = Date.now();
     const cacheAgeMinutes = (now - cached.timestamp) / (1000 * 60);
 
-    if (cacheAgeMinutes > globals.commentCacheMinutes) {
+    if (!commentIsFresh(cached.timestamp, commentCount, now)) {
         // 过期条目移出主缓存（保持原有删除语义），同时暂存至兜底池供刷新失败时回退
         rememberStaleCommentEntry(videoUrl, cached);
         globals.commentCache.delete(videoUrl);
@@ -559,9 +572,9 @@ export function setCommentCache(videoUrl, comments, options = {}) {
     if (options.expectedEpoch !== undefined && options.expectedEpoch !== commentCacheEpoch) return null;
     // 写入前先清理主缓存中的过期条目（过期条目自动转入兜底池）
     const now = Date.now();
-    const expireMs = globals.commentCacheMinutes * 60 * 1000;
+    if (!isCommentCacheReusable(comments?.length)) return null;
     for (const [key, value] of globals.commentCache.entries()) {
-        if (value && (now - value.timestamp > expireMs)) {
+        if (value && !commentIsFresh(value.timestamp, value.comments?.length, now)) {
             rememberStaleCommentEntry(key, value);
             globals.commentCache.delete(key);
         }
@@ -572,7 +585,7 @@ export function setCommentCache(videoUrl, comments, options = {}) {
     const generation = ++commentCacheGeneration;
     globals.commentCache.set(videoUrl, {
         comments: comments,
-        timestamp: now,
+        timestamp: options.timestamp ?? now,
         tier,
         generation,
         formatted: new Map(),
@@ -597,8 +610,9 @@ export function upgradeCommentCache(videoUrl, comments, options = {}) {
     if (options.expectedGeneration !== undefined && existing.generation !== options.expectedGeneration) {
         return null;
     }
-    const cacheAgeMinutes = (Date.now() - existing.timestamp) / (1000 * 60);
-    if (cacheAgeMinutes > globals.commentCacheMinutes) {
+    if (!isCommentCacheReusable(comments.length)) return null;
+    if (!commentIsFresh(existing.timestamp, existing.comments.length)) {
+        rememberStaleCommentEntry(videoUrl, existing);
         globals.commentCache.delete(videoUrl);
         return null;
     }

@@ -6,7 +6,7 @@ import { platformKey, platformTitleKey } from '../utils/platform-util.js';
 import { setRedisKey, updateRedisCaches } from "../utils/redis-util.js";
 import { setLocalRedisKey, updateLocalRedisCaches } from "../utils/local-redis-util.js";
 import {
-    setCommentCache, upgradeCommentCache, getCommentCacheEpoch, isCommentCacheReusable, buildFormatCacheKey, setFormattedCommentCache,
+    setCommentCache, upgradeCommentCache, getCommentCacheEpoch, isCommentCacheReusable, commentFreshMinutes, buildFormatCacheKey, setFormattedCommentCache,
     addAnime, findAnimeIdByCommentId, findTitleById, findUrlById, getCommentCache, getPreferAnimeId,
     getSearchCache, getExactMatchCache, matchSearchCacheKey, setMatchSearchCache, removeRelatedSearchCaches, relatedAnimeDetails, removeEarliestAnime, resolveAnimeById, resolveAnimeByIdFromDetailStore, setPreferByAnimeId, setPreferForTitle, setSearchCache, storeAnimeIdsToMap, writeCacheToFile,
     updateLocalCaches, setLastSearch, getLastSearch, findAnimeTitleById, findIndexById, hasSeasonSpecificPreference, hasLegacySeasonPreference, getAddAnimeError, mergeAddAnimeError,
@@ -4628,7 +4628,7 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
     );
     recordConfigEffect('COMMENT_CACHE_MINUTES', {
       label: '弹幕缓存', kind: 'stats', hit: true,
-      context: { 缓存键: cacheKey, 有效期: `${globals.commentCacheMinutes} 分钟` },
+      context: { 缓存键: cacheKey, 有效期: `${commentFreshMinutes(cachedComments.length)} 分钟` },
       summary: `命中缓存，直接返回 ${cachedComments.length} 条弹幕`,
     });
     phase('弹幕·缓存查询', {
@@ -4640,7 +4640,7 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
 
   recordConfigEffect('COMMENT_CACHE_MINUTES', {
     label: '弹幕缓存', kind: 'stats', hit: false,
-    context: { 缓存键: cacheKey, 有效期: `${globals.commentCacheMinutes} 分钟` },
+    context: { 缓存键: cacheKey, 有效期上限: `${globals.commentCacheMinutes} 分钟` },
     summary: '未命中缓存，继续抓取弹幕',
   });
   phase('弹幕·缓存查询', {
@@ -5071,7 +5071,7 @@ export async function getCommentByUrl(videoUrl, queryFormat, segmentFlag, includ
       }, shouldAttachDuration ? await resolveMergedDuration(url) : null);
       recordConfigEffect('COMMENT_CACHE_MINUTES', {
         label: '弹幕缓存', hit: true,
-        before: { cacheKey, ttlMinutes: globals.commentCacheMinutes },
+        before: { cacheKey, ttlMinutes: commentFreshMinutes(cachedComments.length) },
         after: { count: cachedComments.length },
       });
       phase('弹幕·缓存查询', {
