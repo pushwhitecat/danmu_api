@@ -18,12 +18,12 @@ jobs:
             - name: Checkout target repo
               uses: actions/checkout@v5
               with:
-                token: ${{ secrets.GITHUB_TOKEN }}
+                token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
             - name: Sync Upstream
               uses: aormsby/Fork-Sync-With-Upstream-action@v3.4.3
               with:
-                  target_repo_token: ${{ secrets.GITHUB_TOKEN }}
+                  target_repo_token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
                   upstream_sync_repo: huangxd-/danmu_api
                   upstream_sync_branch: main
                   target_sync_branch: main
@@ -37,7 +37,7 @@ jobs:
               if: failure()
               run: |
                   echo "[Error] Sync failed. This might be due to:"
-                  echo "1. Changes in the upstream workflow file"
+                  echo "1. Changes in the upstream workflow file (add a PAT with Contents + Workflows write access as repository secret SYNC_TOKEN)"
                   echo "2. Merge conflicts that need manual resolution"
                   echo "3. Network issues"
                   echo "Please check the logs and consider manual sync if needed."
